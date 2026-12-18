@@ -15,7 +15,7 @@ const getFromEmail = () => {
 
 export const sendOtpEmail = async (email, otp) => {
   console.log(`\n==================================================`);
-  console.log(`📧 [EMAIL OTP] Verification code for ${email}: ${otp}`);
+  console.log(`📧 [EMAIL OTP] Sent`);
   console.log(`==================================================\n`);
 
   const resend = getResendClient();
@@ -71,7 +71,7 @@ export const sendOtpEmail = async (email, otp) => {
 export const sendVerificationEmail = async (email, token) => {
   const clientUrl = process.env.CLIENT_URL || process.env.FRONTEND_URL || "http://localhost:5173";
   const url = `${clientUrl}/verify-email/${token}`;
-  
+
   console.log(`\n==================================================`);
   console.log(`📧 [EMAIL VERIFICATION] Link for ${email}:`);
   console.log(`🔗 ${url}`);
