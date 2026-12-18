@@ -17,7 +17,7 @@ router.post('/url',              ctrl.addUrlDoc);
 router.post('/upload',           upload.single('file'), ctrl.uploadDoc);
 router.get('/search',            ctrl.searchDocs);
 router.patch('/:docId/pin',      togglePin(Doc));
-router.patch('/:docId',          ctrl.updateDoc);
+router.patch('/:docId',          upload.single('file'), ctrl.updateDoc);
 router.delete('/:docId',         ctrl.deleteDoc);
 
 export default router;

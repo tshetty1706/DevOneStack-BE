@@ -11,7 +11,6 @@ import Prompt from '../models/Prompt.js';
 import Repo from '../models/Repo.js';
 import uploadToCloudinary, { detectFileType } from '../utils/uploadToCloudinary.js';
 import { safeDeleteCloudinaryAsset, inferResourceType } from '../utils/cloudinaryCleanup.js';
-import { saveFileLocally, deleteLocalFile, getLocalFilePath, fetchAndCacheCloudinaryRawAsset } from '../utils/fileStorage.js';
 import cloudinary from '../config/cloudinary.js';
 import {
   verifySpaceOwnership,
@@ -558,22 +557,17 @@ export const uploadItem = async (req, res) => {
 
     const folder = `devonestack/${req.user._id}/${spaceId}`;
 
-    // 1. Save locally for 100% reliable zero-error streaming
-    const localSave = await saveFileLocally(file.buffer, file.originalname, isPdf ? 'documents' : 'images');
-
-    // 2. Upload to Cloudinary for CDN delivery
-    let cloudinaryResult = null;
-    try {
-      cloudinaryResult = await uploadToCloudinary(file.buffer, {
-        folder,
-        public_id: customPublicId,
-        resource_type: resourceType,
-        type: 'upload',
-      });
-      uploadedCloudinaryPublicId = cloudinaryResult?.public_id;
-    } catch (uploadErr) {
-      console.warn("[Upload Pipeline] Cloudinary upload warning (using local file fallback):", uploadErr.message);
+    // Upload directly to Cloudinary for CDN delivery (no local disk storage)
+    const cloudinaryResult = await uploadToCloudinary(file.buffer, {
+      folder,
+      public_id: customPublicId,
+      resource_type: resourceType,
+      type: 'upload',
+    });
+    if (!cloudinaryResult?.secure_url && !cloudinaryResult?.url) {
+      return res.status(500).json({ error: "Failed to upload file to cloud storage." });
     }
+    uploadedCloudinaryPublicId = cloudinaryResult.public_id;
 
     let finalFolderId = null;
     if (
@@ -606,13 +600,13 @@ export const uploadItem = async (req, res) => {
       title: title?.trim() || file.originalname,
       type: finalType,
       docType: docType,
-      cloudinaryPublicId: cloudinaryResult?.public_id || '',
-      cloudinaryUrl: cloudinaryResult?.secure_url || cloudinaryResult?.url || (localSave ? `/${localSave.relativePath}` : ''),
-      format: cloudinaryResult?.format || (isPdf ? 'pdf' : fileExt.replace('.', '')),
-      fileSize: cloudinaryResult?.bytes || file.size,
-      width: cloudinaryResult?.width || null,
-      height: cloudinaryResult?.height || null,
-      localPath: localSave?.relativePath || '',
+      cloudinaryPublicId: cloudinaryResult.public_id || '',
+      cloudinaryUrl: cloudinaryResult.secure_url || cloudinaryResult.url || '',
+      format: cloudinaryResult.format || (isPdf ? 'pdf' : fileExt.replace('.', '')),
+      fileSize: cloudinaryResult.bytes || file.size,
+      width: cloudinaryResult.width || null,
+      height: cloudinaryResult.height || null,
+      localPath: '',
       caption: caption?.trim() || '',
       tags: parseTags(parsedTags),
     });
@@ -670,39 +664,7 @@ export const getItemFile = async (req, res) => {
       (item.cloudinaryPublicId && item.cloudinaryPublicId.toLowerCase().includes('.pdf')) ||
       (item.url && item.url.toLowerCase().includes('.pdf'));
 
-    // Priority 1: Serve directly from local disk (instant, 0 401s, supports Range requests)
-    if (item.localPath) {
-      const absPath = getLocalFilePath(item.localPath);
-      if (absPath) {
-        res.removeHeader('X-Frame-Options');
-        res.setHeader('Content-Security-Policy', "frame-ancestors *");
-        res.setHeader('Content-Type', isPdf ? 'application/pdf' : (item.format ? `image/${item.format}` : 'application/octet-stream'));
-        res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(item.title || 'document')}.${item.format || (isPdf ? 'pdf' : 'bin')}"`);
-        res.setHeader('Cache-Control', 'public, max-age=86400');
-        return res.sendFile(absPath);
-      }
-    }
-
-    // Priority 2: Auto-fetch and cache via Cloudinary Admin signed archive API (bypasses all CDN 401 restrictions)
-    if (isPdf && item.cloudinaryPublicId) {
-      try {
-        const cached = await fetchAndCacheCloudinaryRawAsset(item.cloudinaryPublicId, `${item.title || 'document'}.pdf`);
-        if (cached && cached.absolutePath) {
-          item.localPath = cached.relativePath;
-          await item.save().catch(() => {});
-          res.removeHeader('X-Frame-Options');
-          res.setHeader('Content-Security-Policy', "frame-ancestors *");
-          res.setHeader('Content-Type', 'application/pdf');
-          res.setHeader('Content-Disposition', `inline; filename="${encodeURIComponent(item.title || 'document')}.pdf"`);
-          res.setHeader('Cache-Control', 'public, max-age=86400');
-          return res.sendFile(cached.absolutePath);
-        }
-      } catch (cacheErr) {
-        console.warn('[Cache On-Demand Failed]:', cacheErr.message);
-      }
-    }
-
-    // Priority 2: Proxy stream from Cloudinary
+    // Stream PDF directly from Cloudinary without local disk caching
     if (isPdf && (item.cloudinaryUrl || item.cloudinaryPublicId)) {
       const fetchUrls = [];
 
@@ -786,11 +748,6 @@ export const deleteItem = async (req, res) => {
 
     const itemType = item.type;
     const itemTitle = item.title;
-
-    // Clean local file if exists
-    if (item.localPath) {
-      await deleteLocalFile(item.localPath);
-    }
 
     await Item.deleteOne({ _id: itemId, spaceId });
 
