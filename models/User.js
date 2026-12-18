@@ -8,6 +8,7 @@ const UserSchema = new mongoose.Schema({
   googleId: { type: String, unique: true, sparse: true },
   githubId: { type: String, unique: true, sparse: true },
   avatarUrl: { type: String },
+  avatarPublicId: { type: String, default: '' },
   googleAvatarUrl: { type: String },
   displayName: { type: String },
   bio: { type: String, default: '' },

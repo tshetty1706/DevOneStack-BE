@@ -11,6 +11,7 @@ import Folder from "../models/Folder.js";
 import Item from "../models/Item.js";
 import SpaceView from "../models/SpaceView.js";
 import deleteFromCloudinary from "../utils/deleteFromCloudinary.js";
+import { safeDeleteCloudinaryAsset, inferResourceType } from "../utils/cloudinaryCleanup.js";
 import uploadToCloudinary from "../utils/uploadToCloudinary.js";
 import { logUserHistory } from "../utils/spaceHelpers.js";
 import { can } from "../utils/authorization.js";
@@ -566,12 +567,18 @@ export const deleteSpace = async (req, res) => {
       return res.status(404).json({ error: "Space not found" });
     }
 
-    await Space.findByIdAndDelete(spaceId);
+    const [cloudinaryItems, cloudinaryDocs] = await Promise.all([
+      Item.find({
+        spaceId,
+        cloudinaryPublicId: { $exists: true, $ne: '' }
+      }).select('cloudinaryPublicId docType type format').lean(),
+      Doc.find({
+        spaceId,
+        cloudinaryPublicId: { $exists: true, $ne: '' }
+      }).select('cloudinaryPublicId docType format').lean(),
+    ]);
 
-    const cloudinaryItems = await Item.find({
-      spaceId,
-      cloudinaryPublicId: { $exists: true, $ne: '' }
-    }).select('cloudinaryPublicId docType type').lean();
+    await Space.findByIdAndDelete(spaceId);
 
     await Promise.all([
       Folder.deleteMany({ spaceId }),
@@ -584,15 +591,18 @@ export const deleteSpace = async (req, res) => {
       History.deleteMany({ 'meta.spaceId': spaceId }).catch(() => {}),
     ]);
 
-    // Asynchronous Cloudinary asset cleanup (non-blocking for fast UI response)
-    if (cloudinaryItems && cloudinaryItems.length > 0) {
+    // Safe Cloudinary asset cleanup with retryable failure tracking
+    const assetsToClean = [
+      ...cloudinaryItems.map(item => ({ publicId: item.cloudinaryPublicId, resourceType: inferResourceType(item) })),
+      ...cloudinaryDocs.map(doc => ({ publicId: doc.cloudinaryPublicId, resourceType: inferResourceType(doc) })),
+    ];
+    if (space.thumbnailPublicId) {
+      assetsToClean.push({ publicId: space.thumbnailPublicId, resourceType: 'image' });
+    }
+
+    if (assetsToClean.length > 0) {
       Promise.allSettled(
-        cloudinaryItems.map(item =>
-          deleteFromCloudinary(
-            item.cloudinaryPublicId,
-            (item.docType === 'pdf' || item.type === 'pdf') ? 'raw' : 'image'
-          )
-        )
+        assetsToClean.map(a => safeDeleteCloudinaryAsset(a.publicId, a.resourceType))
       ).catch(err => console.error('Cloudinary background cleanup error:', err));
     }
 

@@ -10,7 +10,7 @@ import SnippetContent from '../models/SnippetContent.js';
 import Prompt from '../models/Prompt.js';
 import Repo from '../models/Repo.js';
 import uploadToCloudinary, { detectFileType } from '../utils/uploadToCloudinary.js';
-import deleteFromCloudinary from '../utils/deleteFromCloudinary.js';
+import { safeDeleteCloudinaryAsset, inferResourceType } from '../utils/cloudinaryCleanup.js';
 import { saveFileLocally, deleteLocalFile, getLocalFilePath, fetchAndCacheCloudinaryRawAsset } from '../utils/fileStorage.js';
 import cloudinary from '../config/cloudinary.js';
 import {
@@ -792,17 +792,12 @@ export const deleteItem = async (req, res) => {
       await deleteLocalFile(item.localPath);
     }
 
-    // Clean Cloudinary asset if exists
-    if (item.cloudinaryPublicId) {
-      const resourceType = (item.docType === 'pdf' || item.format === 'pdf') ? 'raw' : 'image';
-      try {
-        await deleteFromCloudinary(item.cloudinaryPublicId, resourceType);
-      } catch (delErr) {
-        console.error('Failed to delete asset from Cloudinary:', delErr);
-      }
-    }
-
     await Item.deleteOne({ _id: itemId, spaceId });
+
+    // Clean Cloudinary asset safely after MongoDB deletion (skips if still referenced, queues retry on failure)
+    if (item.cloudinaryPublicId) {
+      await safeDeleteCloudinaryAsset(item.cloudinaryPublicId, inferResourceType(item));
+    }
 
     // Decrement space count
     const countField = `${itemType}sCount`;

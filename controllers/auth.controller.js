@@ -4,6 +4,7 @@ import bcrypt from "bcryptjs";
 import User from "../models/User.js";
 import { signAccessToken, signRefreshToken } from "../utils/jwt.js";
 import { sendOtpEmail, sendResetPasswordEmail, sendOAuthReminderEmail, sendResetConfirmationEmail } from "../utils/email.js";
+import { safeDeleteCloudinaryAsset } from "../utils/cloudinaryCleanup.js";
 import { ensureUserHasUsername } from "../utils/usernameGenerator.js";
 import uploadToCloudinary from "../utils/uploadToCloudinary.js";
 
@@ -545,7 +546,14 @@ export const updateProfile = async (req, res) => {
     if (phone !== undefined) user.phone = String(phone).trim();
     if (location !== undefined) user.location = String(location).trim();
     if (website !== undefined) user.website = String(website).trim();
-    if (avatarUrl !== undefined) user.avatarUrl = avatarUrl;
+    let oldAvatarPublicId = null;
+    if (avatarUrl !== undefined) {
+      if (!avatarUrl && user.avatarPublicId) {
+        oldAvatarPublicId = user.avatarPublicId;
+        user.avatarPublicId = '';
+      }
+      user.avatarUrl = avatarUrl;
+    }
 
     if (socials && typeof socials === 'object') {
       user.socials = {
@@ -567,6 +575,9 @@ export const updateProfile = async (req, res) => {
     }
 
     await user.save();
+    if (oldAvatarPublicId) {
+      await safeDeleteCloudinaryAsset(oldAvatarPublicId, 'image');
+    }
     return res.json({ message: "Profile updated successfully", user });
   } catch (err) {
     console.error("updateProfile error:", err);
@@ -594,8 +605,14 @@ export const uploadAvatar = async (req, res) => {
       return res.status(404).json({ error: "User not found" });
     }
 
+    const oldAvatarPublicId = user.avatarPublicId;
     user.avatarUrl = result.secure_url;
+    user.avatarPublicId = result.public_id;
     await user.save();
+
+    if (oldAvatarPublicId && oldAvatarPublicId !== result.public_id) {
+      await safeDeleteCloudinaryAsset(oldAvatarPublicId, 'image');
+    }
 
     return res.json({
       message: "Avatar updated successfully",
