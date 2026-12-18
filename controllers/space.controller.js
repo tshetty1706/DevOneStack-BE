@@ -1,5 +1,7 @@
 import crypto from "crypto";
 import Space from "../models/Space.js";
+import User from "../models/User.js";
+import InboxItem from "../models/InboxItem.js";
 import History from "../models/History.js";
 import Learning from "../models/Learning.js";
 import Snippet from "../models/Snippet.js";
@@ -74,6 +76,7 @@ export const getSpace = async (req, res) => {
     const { id } = req.params;
     const space = await Space.findById(id)
       .populate('owner', 'username displayName avatarUrl')
+      .populate('collaborators.user', 'username displayName avatarUrl')
       .lean();
 
     if (!space) {
@@ -82,7 +85,11 @@ export const getSpace = async (req, res) => {
 
     // Check central authorization
     if (!can(req.user, 'view', space)) {
-      return res.status(404).json({ error: "Space not found" });
+      return res.status(403).json({
+        error: "You do not have access to this private Space.",
+        code: "PRIVATE_SPACE_ACCESS_DENIED",
+        spaceName: space.name,
+      });
     }
 
     // Track daily view deduplication for public spaces (exclude owner)
@@ -103,32 +110,14 @@ export const getSpace = async (req, res) => {
       }
     }
 
-    // Lineage & Attribution security (Phase 5.1):
-    // Link to source only if public. For private sources, display generic attribution and sanitize private owner/source details.
-    if (space.clonedFrom) {
-      if (space.clonedFromPrivate) {
-        space.clonedAttribution = {
-          isPrivate: true,
-          label: 'Cloned from a private Space'
-        };
-        delete space.clonedFromOwner;
-        delete space.clonedFrom;
-      } else if (space.clonedFrom?.visibility === 'public' && space.clonedFromOwner?.username) {
-        space.clonedAttribution = {
-          isPrivate: false,
-          label: `Cloned from @${space.clonedFromOwner.username}`,
-          username: space.clonedFromOwner.username,
-          spaceId: space.clonedFrom._id,
-          spaceName: space.clonedFrom.name
-        };
-      } else {
-        space.clonedAttribution = {
-          isPrivate: true,
-          label: 'Cloned from a private Space'
-        };
-        delete space.clonedFromOwner;
-        delete space.clonedFrom;
-      }
+    // Lineage & Attribution: preserve clonedFrom metadata (informational only)
+    if (space.clonedFrom?.spaceId) {
+      const ownerName = space.clonedFrom.originalOwnerName || space.clonedFrom.originalOwnerUsername || 'Unknown';
+      space.clonedAttribution = {
+        label: `Originally created by ${ownerName}`,
+        originalOwnerName: ownerName,
+        originalOwnerUsername: space.clonedFrom.originalOwnerUsername || '',
+      };
     }
 
     // Attach authoritative role and permission flags
@@ -140,7 +129,7 @@ export const getSpace = async (req, res) => {
     const collabRole = userCollab?.role;
     space.currentUserRole = isSpaceOwner ? 'owner' : (collabRole || 'visitor');
     space.isOwner = isSpaceOwner;
-    space.canEdit = isSpaceOwner || collabRole === 'editor';
+    space.canEdit = isSpaceOwner || collabRole === 'edit';
     space.canManage = isSpaceOwner;
 
     return res.json(space);
@@ -376,6 +365,40 @@ export const updateSpace = async (req, res) => {
       update.tags = Array.isArray(tags)
         ? tags.map(t => typeof t === 'string' ? t.trim() : '').filter(Boolean)
         : (typeof tags === 'string' ? tags.split(',').map(t => t.trim()).filter(Boolean) : []);
+    }
+
+    if (visibility !== undefined) {
+      const existing = await Space.findById(id);
+      if (!existing || !can(req.user._id, 'change_visibility', existing)) {
+        return res.status(403).json({ error: 'You are not allowed to change visibility for this Space' });
+      }
+      if (visibility === 'private') {
+        update.clonePermissions = {
+          allowCloning: false,
+          allowPublishing: false,
+          allowCollaborators: false,
+          allowOthersToClone: false,
+        };
+      }
+    }
+
+    if (req.body.clonePermissions !== undefined) {
+      const existing = await Space.findById(id);
+      if (!existing || !can(req.user._id, 'manage_clone_permissions', existing)) {
+        return res.status(403).json({ error: 'Clone permissions cannot be modified for this Space' });
+      }
+      const effectiveVisibility = visibility !== undefined ? visibility : existing.visibility;
+      const cp = req.body.clonePermissions || {};
+      const allowCloning = Boolean(cp.allowCloning);
+      if (allowCloning && effectiveVisibility !== 'public') {
+        return res.status(400).json({ error: 'Your Space must be Public to allow cloning.' });
+      }
+      update.clonePermissions = {
+        allowCloning: effectiveVisibility === 'public' ? allowCloning : false,
+        allowPublishing: effectiveVisibility === 'public' && allowCloning ? Boolean(cp.allowPublishing) : false,
+        allowCollaborators: effectiveVisibility === 'public' && allowCloning ? Boolean(cp.allowCollaborators) : false,
+        allowOthersToClone: effectiveVisibility === 'public' && allowCloning ? Boolean(cp.allowOthersToClone) : false,
+      };
     }
 
     const space = await Space.findByIdAndUpdate(
@@ -707,5 +730,395 @@ export const uploadSpaceThumbnail = async (req, res) => {
   } catch (err) {
     console.error("uploadSpaceThumbnail error:", err);
     return res.status(500).json({ error: "Unable to upload thumbnail. Please try again." });
+  }
+};
+
+/**
+ * GET /api/spaces/users/search?username=...&spaceId=...
+ * Strictly searches by unique User ID (username) only. Never searches by email or full name.
+ * When username is empty, returns previously shared-with users from spaces owned by req.user.
+ */
+export const searchUsersByUniqueId = async (req, res) => {
+  try {
+    const rawQuery = (req.query.username || '').trim().replace(/^@/, '');
+    const { spaceId } = req.query;
+    const currentUserId = req.user._id.toString();
+
+    let excludedIds = new Set([currentUserId]);
+    if (spaceId) {
+      const space = await Space.findById(spaceId).select('owner collaborators').lean();
+      if (space) {
+        if (space.owner) excludedIds.add(space.owner.toString());
+        (space.collaborators || []).forEach((c) => {
+          if (c.user) excludedIds.add(c.user.toString());
+        });
+      }
+    }
+
+    if (!rawQuery) {
+      const ownedSpaces = await Space.find({ owner: req.user._id })
+        .select('collaborators')
+        .populate('collaborators.user', 'username displayName avatarUrl')
+        .lean();
+
+      const seen = new Map();
+      for (const sp of ownedSpaces) {
+        for (const c of sp.collaborators || []) {
+          const u = c.user;
+          if (!u || !u._id) continue;
+          const uid = u._id.toString();
+          if (excludedIds.has(uid) || seen.has(uid)) continue;
+          seen.set(uid, {
+            _id: u._id,
+            username: u.username,
+            displayName: u.displayName || u.username,
+            avatarUrl: u.avatarUrl || '',
+          });
+        }
+      }
+      return res.json({ users: Array.from(seen.values()).slice(0, 10) });
+    }
+
+    if (!/^[a-zA-Z0-9_.-]{1,40}$/.test(rawQuery)) {
+      return res.json({ users: [] });
+    }
+
+    const escaped = rawQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const users = await User.find({
+      username: { $regex: `^${escaped}`, $options: 'i' },
+      _id: { $nin: Array.from(excludedIds) },
+    })
+      .select('username displayName avatarUrl')
+      .limit(10)
+      .lean();
+
+    return res.json({
+      users: users.map((u) => ({
+        _id: u._id,
+        username: u.username,
+        displayName: u.displayName || u.username,
+        avatarUrl: u.avatarUrl || '',
+      })),
+    });
+  } catch (err) {
+    console.error('searchUsersByUniqueId error:', err);
+    return res.status(500).json({ error: 'Failed to search users' });
+  }
+};
+
+/**
+ * GET /api/spaces/:id/collaborators
+ */
+export const getCollaborators = async (req, res) => {
+  try {
+    const space = await Space.findById(req.params.id)
+      .populate('owner', 'username displayName avatarUrl')
+      .populate('collaborators.user', 'username displayName avatarUrl')
+      .lean();
+
+    if (!space) return res.status(404).json({ error: 'Space not found' });
+    if (!can(req.user._id, 'view', space)) {
+      return res.status(403).json({ error: 'Access denied' });
+    }
+
+    return res.json({
+      owner: space.owner,
+      collaborators: (space.collaborators || []).map((c) => ({
+        user: c.user,
+        role: c.role,
+        addedAt: c.addedAt,
+      })),
+    });
+  } catch (err) {
+    console.error('getCollaborators error:', err);
+    return res.status(500).json({ error: 'Failed to load collaborators' });
+  }
+};
+
+/**
+ * POST /api/spaces/:id/collaborators
+ * Body: { username, role: 'edit' | 'view' }
+ */
+export const addCollaborator = async (req, res) => {
+  try {
+    const { username, role = 'view' } = req.body;
+    if (!['edit', 'view'].includes(role)) {
+      return res.status(400).json({ error: 'Role must be edit or view' });
+    }
+
+    const cleanUsername = (username || '').trim().replace(/^@/, '');
+    if (!cleanUsername || !/^[a-zA-Z0-9_.-]{1,40}$/.test(cleanUsername)) {
+      return res.status(400).json({ error: 'Valid User ID is required' });
+    }
+
+    const space = await Space.findById(req.params.id);
+    if (!space) return res.status(404).json({ error: 'Space not found' });
+
+    if (!can(req.user._id, 'manage_collaborators', space)) {
+      return res.status(403).json({ error: 'You are not allowed to manage collaborators for this Space' });
+    }
+
+    const targetUser = await User.findOne({
+      username: { $regex: `^${cleanUsername.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}$`, $options: 'i' },
+    }).select('username displayName avatarUrl');
+
+    if (!targetUser) {
+      return res.status(404).json({ error: `No user found with User ID "${cleanUsername}"` });
+    }
+
+    if (targetUser._id.toString() === space.owner.toString()) {
+      return res.status(400).json({ error: 'Space owner already has full access' });
+    }
+
+    const alreadyAdded = (space.collaborators || []).some(
+      (c) => c.user.toString() === targetUser._id.toString()
+    );
+    if (alreadyAdded) {
+      return res.status(400).json({ error: 'User is already a collaborator on this Space' });
+    }
+
+    space.collaborators.push({
+      user: targetUser._id,
+      role,
+      addedAt: new Date(),
+      addedBy: req.user._id,
+    });
+    space.contributorsCount = 1 + space.collaborators.length;
+    await space.save();
+
+    await logUserHistory(
+      req.user._id,
+      'added_collaborator',
+      `Added @${targetUser.username} as ${role} to "${space.name}"`,
+      { spaceId: space._id, targetUserId: targetUser._id }
+    );
+
+    return res.status(201).json({
+      collaborator: {
+        user: targetUser,
+        role,
+        addedAt: new Date(),
+      },
+    });
+  } catch (err) {
+    console.error('addCollaborator error:', err);
+    return res.status(500).json({ error: 'Failed to add collaborator' });
+  }
+};
+
+/**
+ * PATCH /api/spaces/:id/collaborators/:userId
+ * Body: { role: 'edit' | 'view' }
+ */
+export const updateCollaboratorRole = async (req, res) => {
+  try {
+    const { role } = req.body;
+    if (!['edit', 'view'].includes(role)) {
+      return res.status(400).json({ error: 'Role must be edit or view' });
+    }
+
+    const space = await Space.findById(req.params.id);
+    if (!space) return res.status(404).json({ error: 'Space not found' });
+
+    if (!can(req.user._id, 'manage_collaborators', space)) {
+      return res.status(403).json({ error: 'Only the Space owner can change collaborator roles' });
+    }
+
+    const collab = (space.collaborators || []).find(
+      (c) => c.user.toString() === req.params.userId
+    );
+    if (!collab) {
+      return res.status(404).json({ error: 'Collaborator not found' });
+    }
+
+    collab.role = role;
+    await space.save();
+
+    return res.json({ message: 'Role updated', userId: req.params.userId, role });
+  } catch (err) {
+    console.error('updateCollaboratorRole error:', err);
+    return res.status(500).json({ error: 'Failed to update collaborator role' });
+  }
+};
+
+/**
+ * DELETE /api/spaces/:id/collaborators/:userId
+ * Owner can remove any collaborator; collaborator can remove themselves (Leave Space).
+ */
+export const removeCollaborator = async (req, res) => {
+  try {
+    const space = await Space.findById(req.params.id);
+    if (!space) return res.status(404).json({ error: 'Space not found' });
+
+    const isOwner = space.owner.toString() === req.user._id.toString();
+    const isSelf = req.params.userId === req.user._id.toString();
+
+    if (!isOwner && !isSelf) {
+      return res.status(403).json({ error: 'Not authorized to remove this collaborator' });
+    }
+
+    const beforeCount = (space.collaborators || []).length;
+    space.collaborators = (space.collaborators || []).filter(
+      (c) => c.user.toString() !== req.params.userId
+    );
+
+    if (space.collaborators.length === beforeCount) {
+      return res.status(404).json({ error: 'Collaborator not found' });
+    }
+
+    space.contributorsCount = 1 + space.collaborators.length;
+    await space.save();
+
+    return res.json({ message: isSelf ? 'Left Space' : 'Collaborator access removed' });
+  } catch (err) {
+    console.error('removeCollaborator error:', err);
+    return res.status(500).json({ error: 'Failed to remove collaborator' });
+  }
+};
+
+/**
+ * POST /api/spaces/:id/clone
+ * Clones a Public Space with an independent permission snapshot.
+ */
+export const cloneSpace = async (req, res) => {
+  try {
+    const source = await Space.findById(req.params.id)
+      .populate('owner', 'username displayName')
+      .lean();
+
+    if (!source) return res.status(404).json({ error: 'Space not found' });
+
+    if (!can(req.user._id, 'clone', source)) {
+      return res.status(403).json({ error: 'Cloning is not permitted for this Space' });
+    }
+
+    const cp = source.clonePermissions || {};
+    const canPublish = Boolean(cp.allowPublishing);
+    const canInviteCollaborators = Boolean(cp.allowCollaborators);
+    const canAllowCloning = Boolean(cp.allowOthersToClone);
+
+    const requestedVisibility = req.body?.visibility === 'public' ? 'public' : 'private';
+    const finalVisibility = canPublish ? requestedVisibility : 'private';
+
+    const clonedSpace = await Space.create({
+      owner: req.user._id,
+      name: `${source.name} (Clone)`,
+      description: source.description || '',
+      tool: source.tool || '',
+      thumbnail: source.thumbnail || '',
+      visibility: finalVisibility,
+      icon: source.icon || 'ri-folder-line',
+      iconKey: source.iconKey || 'ri-folder-line',
+      language: source.language || '',
+      tags: Array.isArray(source.tags) ? [...source.tags] : [],
+      template: source.template || 'blank',
+      enabledModules: Array.isArray(source.enabledModules) ? [...source.enabledModules] : ['overview', 'explorer', 'notes', 'learnings', 'snippets', 'docs'],
+      readme: source.readme || '',
+      docsCount: source.docsCount || 0,
+      notesCount: source.notesCount || 0,
+      learningsCount: source.learningsCount || 0,
+      snippetsCount: source.snippetsCount || 0,
+      reposCount: source.reposCount || 0,
+      promptsCount: source.promptsCount || 0,
+      imagesCount: source.imagesCount || 0,
+      collaborators: [],
+      contributorsCount: 1,
+      clonePermissions: {
+        allowCloning: false,
+        allowPublishing: false,
+        allowCollaborators: false,
+        allowOthersToClone: false,
+      },
+      cloneCapabilities: {
+        canPublish,
+        canInviteCollaborators,
+        canAllowCloning,
+      },
+      clonedFrom: {
+        spaceId: source._id,
+        originalOwnerId: source.owner?._id || source.owner,
+        originalOwnerName: source.owner?.displayName || source.owner?.username || 'Unknown',
+        originalOwnerUsername: source.owner?.username || '',
+        clonedAt: new Date(),
+      },
+    });
+
+    // Clone folders preserving hierarchy
+    const sourceFolders = await Folder.find({ spaceId: source._id }).lean();
+    const folderIdMap = new Map();
+    for (const f of sourceFolders) {
+      const newFolder = await Folder.create({
+        owner: req.user._id,
+        spaceId: clonedSpace._id,
+        name: f.name,
+        parentId: null,
+        color: f.color,
+        icon: f.icon,
+      });
+      folderIdMap.set(f._id.toString(), newFolder._id);
+    }
+    for (const f of sourceFolders) {
+      if (f.parentId && folderIdMap.has(f.parentId.toString())) {
+        await Folder.findByIdAndUpdate(folderIdMap.get(f._id.toString()), {
+          parentId: folderIdMap.get(f.parentId.toString()),
+        });
+      }
+    }
+
+    // Clone items
+    const sourceItems = await Item.find({ spaceId: source._id }).lean();
+    if (sourceItems.length > 0) {
+      const clonedItems = sourceItems.map((it) => {
+        const { _id, createdAt, updatedAt, __v, ...rest } = it;
+        return {
+          ...rest,
+          owner: req.user._id,
+          spaceId: clonedSpace._id,
+          folderId: it.folderId && folderIdMap.has(it.folderId.toString())
+            ? folderIdMap.get(it.folderId.toString())
+            : null,
+        };
+      });
+      await Item.insertMany(clonedItems);
+    }
+
+    await logUserHistory(
+      req.user._id,
+      'cloned_space',
+      `Cloned Space "${source.name}"`,
+      { spaceId: clonedSpace._id, sourceSpaceId: source._id }
+    );
+
+    return res.status(201).json({ space: clonedSpace });
+  } catch (err) {
+    console.error('cloneSpace error:', err);
+    return res.status(500).json({ error: 'Failed to clone Space' });
+  }
+};
+
+/**
+ * POST /api/spaces/:id/request-access
+ * Sends an Inbox access-request message to the Space owner.
+ */
+export const requestSpaceAccess = async (req, res) => {
+  try {
+    const space = await Space.findById(req.params.id).select('owner name visibility').lean();
+    if (!space) return res.status(404).json({ error: 'Space not found' });
+
+    const requesterName = req.user.displayName || req.user.username || 'A user';
+    const requesterUsername = req.user.username ? `@${req.user.username}` : '';
+
+    await InboxItem.create({
+      owner: space.owner,
+      url: `/spaces/${space._id}`,
+      title: `Access request for "${space.name}" from ${requesterName} (${requesterUsername})`,
+      type: 'Link',
+      assignedStack: space._id,
+    });
+
+    return res.json({ message: 'Access request sent to the Space owner' });
+  } catch (err) {
+    console.error('requestSpaceAccess error:', err);
+    return res.status(500).json({ error: 'Failed to send access request' });
   }
 };

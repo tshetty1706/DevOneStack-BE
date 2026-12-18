@@ -29,8 +29,39 @@ const SpaceSchema = new mongoose.Schema({
   imagesCount:      { type: Number, default: 0, min: 0 },
   communitiesCount: { type: Number, default: 0, min: 0 },
   isPinned:         { type: Boolean, default: false },
-  isArchived:       { type: Boolean, default: false }
+  isArchived:       { type: Boolean, default: false },
+
+  collaborators: [{
+    user:    { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
+    role:    { type: String, enum: ['edit', 'view'], default: 'view' },
+    addedAt: { type: Date, default: Date.now },
+    addedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+  }],
+
+  clonePermissions: {
+    allowCloning:       { type: Boolean, default: false },
+    allowPublishing:    { type: Boolean, default: false },
+    allowCollaborators: { type: Boolean, default: false },
+    allowOthersToClone: { type: Boolean, default: false },
+  },
+
+  // Capabilities granted at clone time (snapshot from source Space's clonePermissions)
+  cloneCapabilities: {
+    canPublish:            { type: Boolean, default: true },
+    canInviteCollaborators:{ type: Boolean, default: true },
+    canAllowCloning:       { type: Boolean, default: true },
+  },
+
+  clonedFrom: {
+    spaceId:               { type: mongoose.Schema.Types.ObjectId, ref: 'Space' },
+    originalOwnerId:       { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
+    originalOwnerName:     { type: String, default: '' },
+    originalOwnerUsername: { type: String, default: '' },
+    clonedAt:              { type: Date },
+  },
 }, { timestamps: true });
+
+SpaceSchema.index({ 'collaborators.user': 1 });
 
 SpaceSchema.index({ owner: 1, isPinned: -1, updatedAt: -1 });
 SpaceSchema.index({ visibility: 1, updatedAt: -1 });
