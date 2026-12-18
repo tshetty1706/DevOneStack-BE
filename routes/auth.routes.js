@@ -4,7 +4,7 @@ import {
   signup,
   login,
   logout,
-  verifyEmail,
+  verifyOtp,
   resendVerification,
   forgotPassword,
   resetPassword,
@@ -25,7 +25,7 @@ const router = express.Router();
 router.post("/signup", signupLimiter, signup);
 router.post("/login", loginLimiter, login);
 router.post("/logout", logout);
-router.get("/verify-email/:token", verifyEmail);
+router.post("/verify-otp", verifyOtp);
 router.post("/resend-verification", signupLimiter, resendVerification);
 router.post("/forgot-password", forgotPasswordLimiter, forgotPassword);
 router.post("/reset-password/:token", resetPasswordLimiter, resetPassword);

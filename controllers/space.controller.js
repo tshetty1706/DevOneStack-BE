@@ -7,7 +7,6 @@ import SnippetContent from "../models/SnippetContent.js";
 import Doc from "../models/Doc.js";
 import Repo from "../models/Repo.js";
 import Prompt from "../models/Prompt.js";
-import Community from "../models/Community.js";
 import Folder from "../models/Folder.js";
 import Item from "../models/Item.js";
 import SpaceView from "../models/SpaceView.js";
@@ -74,9 +73,6 @@ export const getSpace = async (req, res) => {
     const { id } = req.params;
     const space = await Space.findById(id)
       .populate('owner', 'username displayName avatarUrl')
-      .populate('collaborators.user', 'username displayName avatarUrl')
-      .populate('clonedFromOwner', 'username displayName avatarUrl')
-      .populate('clonedFrom', 'name visibility')
       .lean();
 
     if (!space) {
@@ -385,7 +381,7 @@ export const updateSpace = async (req, res) => {
       id,
       update,
       { new: true, runValidators: true }
-    ).populate('owner', 'username displayName avatarUrl').populate('collaborators.user', 'username displayName avatarUrl');
+    ).populate('owner', 'username displayName avatarUrl');
 
     if (readme !== undefined) {
       await logUserHistory(req.user._id, 'updated_readme', `Updated Space README`, { spaceId: id });
@@ -585,7 +581,6 @@ export const deleteSpace = async (req, res) => {
       Snippet.deleteMany({ spaceId }).catch(() => {}),
       Repo.deleteMany({ spaceId }).catch(() => {}),
       Prompt.deleteMany({ spaceId }).catch(() => {}),
-      Community.deleteMany({ spaceId }).catch(() => {}),
       History.deleteMany({ 'meta.spaceId': spaceId }).catch(() => {}),
     ]);
 

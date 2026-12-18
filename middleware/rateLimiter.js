@@ -66,14 +66,3 @@ export const followLimiter = rateLimit({
   standardHeaders: true,
   legacyHeaders: false,
 });
-
-// Clone operation rate limiter (10/day)
-export const cloneLimiter = rateLimit({
-  windowMs: 24 * 60 * 60 * 1000,
-  max: isProd ? 10 : 100,
-  keyGenerator: (req) => req.user?._id?.toString() || req.ip,
-  validate: false,
-  message: { error: "Daily clone limit reached (10 clones/day)." },
-  standardHeaders: true,
-  legacyHeaders: false,
-});

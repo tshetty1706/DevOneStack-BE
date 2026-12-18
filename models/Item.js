@@ -8,7 +8,7 @@ const ItemSchema = new Schema({
   title:       { type: String, required: true, trim: true, maxLength: 200 },
   type:        {
     type: String,
-    enum: ['note', 'doc', 'snippet', 'learning', 'prompt', 'repo', 'image', 'community'],
+    enum: ['note', 'doc', 'snippet', 'learning', 'prompt', 'repo', 'image'],
     required: true,
     index: true
   },
@@ -17,7 +17,7 @@ const ItemSchema = new Schema({
   caption:     { type: String, default: '', maxLength: 300 },
   tags:        [{ type: String, trim: true, maxLength: 50 }],
   isPinned:    { type: Boolean, default: false },
-  source:      { type: String, enum: ['user', 'clone', 'import', 'system'], default: 'user', index: true },
+  source:      { type: String, enum: ['user', 'import', 'system'], default: 'user', index: true },
 
   // Specific content attributes
   docType:     { type: String, enum: ['url', 'pdf', 'image', 'markdown'], default: 'markdown' },
@@ -35,11 +35,6 @@ const ItemSchema = new Schema({
   model:       { type: String, trim: true, maxLength: 50 },
   usedCount:   { type: Number, default: 0 },
   lastUsed:    { type: Date },
-
-  // Community attributes
-  platform:    { type: String, trim: true, default: 'other' },
-  memberCount: { type: String, trim: true, maxLength: 50 },
-  credentials: { type: String, default: '' },
 
   // Cloudinary references (for PDFs and Images)
   cloudinaryPublicId: { type: String },

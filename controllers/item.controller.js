@@ -9,7 +9,6 @@ import Snippet from '../models/Snippet.js';
 import SnippetContent from '../models/SnippetContent.js';
 import Prompt from '../models/Prompt.js';
 import Repo from '../models/Repo.js';
-import Community from '../models/Community.js';
 import uploadToCloudinary, { detectFileType } from '../utils/uploadToCloudinary.js';
 import deleteFromCloudinary from '../utils/deleteFromCloudinary.js';
 import { saveFileLocally, deleteLocalFile, getLocalFilePath, fetchAndCacheCloudinaryRawAsset } from '../utils/fileStorage.js';
@@ -190,29 +189,6 @@ async function autoMigrateLegacyItems(spaceId, ownerId) {
       }
     }
 
-    // 6. Migrate Communities
-    const communities = await Community.find({ spaceId }).lean();
-    for (const c of communities) {
-      const exists = await Item.exists({ _id: c._id });
-      if (!exists) {
-        await Item.create({
-          _id: c._id,
-          owner: c.owner || ownerId,
-          spaceId,
-          folderId: null,
-          title: c.name || 'Untitled Community',
-          type: 'community',
-          url: c.url || '',
-          platform: c.platform || 'other',
-          caption: c.caption || '',
-          memberCount: c.memberCount || '',
-          tags: c.tags || [],
-          isPinned: c.isPinned || false,
-          createdAt: c.createdAt,
-          updatedAt: c.updatedAt
-        }).catch(() => {});
-      }
-    }
   } catch (err) {
     console.error('autoMigrateLegacyItems error:', err);
   }
@@ -331,7 +307,7 @@ export const createItem = async (req, res) => {
       return res.status(400).json({ error: 'Item title is required' });
     }
 
-    const validTypes = ['note', 'doc', 'snippet', 'learning', 'prompt', 'repo', 'image', 'community'];
+    const validTypes = ['note', 'doc', 'snippet', 'learning', 'prompt', 'repo', 'image'];
     const finalType = validTypes.includes(type) ? type : 'note';
 
     // Verify or assign folderId (null means Space Root)
