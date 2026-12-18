@@ -13,6 +13,7 @@ import {
   addCollaborator,
   updateCollaboratorRole,
   removeCollaborator,
+  cancelCollaboratorInvitation,
   cloneSpace,
   requestSpaceAccess,
 } from "../controllers/space.controller.js";
@@ -36,6 +37,7 @@ router.get("/:id/collaborators", protectRoute, getCollaborators);
 router.post("/:id/collaborators", protectRoute, addCollaborator);
 router.patch("/:id/collaborators/:userId", protectRoute, updateCollaboratorRole);
 router.delete("/:id/collaborators/:userId", protectRoute, removeCollaborator);
+router.delete("/:id/invitations/:inviteId", protectRoute, cancelCollaboratorInvitation);
 router.post("/:id/clone", protectRoute, cloneSpace);
 router.post("/:id/request-access", protectRoute, requestSpaceAccess);
 

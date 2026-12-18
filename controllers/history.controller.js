@@ -4,17 +4,27 @@ import { can } from "../utils/authorization.js";
 
 export const getHistory = async (req, res) => {
   try {
-    const { spaceId, limit } = req.query;
+    const { spaceId, limit, scope = 'mine' } = req.query;
     const limitNum = Math.min(Math.max(parseInt(limit, 10) || 20, 1), 50);
 
     const filter = {};
     if (spaceId) {
       const space = await Space.findById(spaceId);
-      if (!space || !can(req.user, 'manage_space', space)) {
-        // Space activity is owner-only per security architecture; return empty array for unauthorized viewers
-        return res.json([]);
+      if (!space) return res.json([]);
+
+      if (scope === 'collaborators') {
+        if (!can(req.user, 'manage_space', space)) {
+          return res.json([]);
+        }
+        filter['meta.spaceId'] = spaceId;
+        filter.owner = { $ne: space.owner };
+      } else {
+        if (!can(req.user, 'edit_items', space)) {
+          return res.json([]);
+        }
+        filter['meta.spaceId'] = spaceId;
+        filter.owner = req.user._id;
       }
-      filter['meta.spaceId'] = spaceId;
     } else {
       filter.owner = req.user._id;
     }

@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import Space from "../models/Space.js";
+import Notification from "../models/Notification.js";
 import User from "../models/User.js";
 import InboxItem from "../models/InboxItem.js";
 import History from "../models/History.js";
@@ -244,7 +245,13 @@ export const updateSpace = async (req, res) => {
       return res.status(404).json({ error: "Space not found" });
     }
 
-    if (!can(req.user, 'manage_space', existingSpace)) {
+    const bodyKeys = Object.keys(req.body || {});
+    const isReadmeOnlyUpdate = bodyKeys.length > 0 && bodyKeys.every((k) => k === 'readme');
+    if (isReadmeOnlyUpdate) {
+      if (!can(req.user, 'edit_items', existingSpace)) {
+        return res.status(403).json({ error: "You do not have permission to edit this Space's README" });
+      }
+    } else if (!can(req.user, 'manage_space', existingSpace)) {
       return res.status(404).json({ error: "Space not found" });
     }
 
@@ -821,6 +828,29 @@ export const getCollaborators = async (req, res) => {
       return res.status(403).json({ error: 'Access denied' });
     }
 
+    let invitations = [];
+    if (can(req.user._id, 'manage_collaborators', space)) {
+      const inviteDocs = await Notification.find({
+        type: 'request',
+        'data.kind': 'collaborator_invite',
+        'data.spaceId': space._id.toString(),
+        'data.status': { $in: ['pending', 'rejected'] },
+      })
+        .populate('recipient', 'username displayName avatarUrl')
+        .sort({ createdAt: -1 })
+        .lean();
+
+      invitations = inviteDocs
+        .filter((d) => d.recipient)
+        .map((d) => ({
+          _id: d._id,
+          user: d.recipient,
+          role: d.data?.role || 'view',
+          status: d.data?.status || 'pending',
+          createdAt: d.createdAt,
+        }));
+    }
+
     return res.json({
       owner: space.owner,
       collaborators: (space.collaborators || []).map((c) => ({
@@ -828,6 +858,7 @@ export const getCollaborators = async (req, res) => {
         role: c.role,
         addedAt: c.addedAt,
       })),
+      invitations,
     });
   } catch (err) {
     console.error('getCollaborators error:', err);
@@ -877,27 +908,50 @@ export const addCollaborator = async (req, res) => {
       return res.status(400).json({ error: 'User is already a collaborator on this Space' });
     }
 
-    space.collaborators.push({
-      user: targetUser._id,
-      role,
-      addedAt: new Date(),
-      addedBy: req.user._id,
+    const existingPending = await Notification.findOne({
+      recipient: targetUser._id,
+      type: 'request',
+      'data.kind': 'collaborator_invite',
+      'data.spaceId': space._id.toString(),
+      'data.status': 'pending',
+    }).lean();
+
+    if (existingPending) {
+      return res.status(400).json({ error: 'An invitation is already pending for this user' });
+    }
+
+    const ownerName = req.user.displayName || req.user.username || 'Space Owner';
+    const inviteNotif = await createInboxNotification({
+      recipient: targetUser._id,
+      sender: req.user._id,
+      type: 'request',
+      category: 'general',
+      data: {
+        kind: 'collaborator_invite',
+        spaceId: space._id.toString(),
+        spaceName: space.name,
+        role,
+        status: 'pending',
+        ownerName,
+        ownerUsername: req.user.username,
+        ownerAvatar: req.user.avatarUrl || '',
+      },
     });
-    space.contributorsCount = 1 + space.collaborators.length;
-    await space.save();
 
     await logUserHistory(
       req.user._id,
-      'added_collaborator',
-      `Added @${targetUser.username} as ${role} to "${space.name}"`,
+      'invited_collaborator',
+      `Invited @${targetUser.username} as ${role} to "${space.name}"`,
       { spaceId: space._id, targetUserId: targetUser._id }
     );
 
     return res.status(201).json({
-      collaborator: {
+      pendingRequest: {
+        _id: inviteNotif._id,
         user: targetUser,
         role,
-        addedAt: new Date(),
+        status: 'pending',
+        createdAt: inviteNotif.createdAt,
       },
     });
   } catch (err) {
@@ -973,6 +1027,38 @@ export const removeCollaborator = async (req, res) => {
   } catch (err) {
     console.error('removeCollaborator error:', err);
     return res.status(500).json({ error: 'Failed to remove collaborator' });
+  }
+};
+
+/**
+ * DELETE /api/spaces/:id/invitations/:inviteId
+ * Cancels/removes a pending or rejected collaborator invitation and deletes the receiver's notification.
+ */
+export const cancelCollaboratorInvitation = async (req, res) => {
+  try {
+    const space = await Space.findById(req.params.id);
+    if (!space) return res.status(404).json({ error: 'Space not found' });
+
+    if (!can(req.user._id, 'manage_collaborators', space)) {
+      return res.status(403).json({ error: 'You are not allowed to manage collaborators for this Space' });
+    }
+
+    const deleted = await Notification.findOneAndDelete({
+      _id: req.params.inviteId,
+      type: 'request',
+      'data.kind': 'collaborator_invite',
+      'data.spaceId': space._id.toString(),
+      'data.status': { $in: ['pending', 'rejected'] },
+    });
+
+    if (!deleted) {
+      return res.status(404).json({ error: 'Invitation not found' });
+    }
+
+    return res.json({ message: 'Invitation cancelled' });
+  } catch (err) {
+    console.error('cancelCollaboratorInvitation error:', err);
+    return res.status(500).json({ error: 'Failed to cancel invitation' });
   }
 };
 
