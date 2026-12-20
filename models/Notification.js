@@ -7,18 +7,14 @@ const NotificationSchema = new mongoose.Schema({
   category:  {
     type: String,
     enum: [
-      'clone_request',
-      'collab_invite',
       'new_follower',
       'post_like',
       'post_comment',
       'comment_reply',
       'space_starred',
-      'clone_completed',
+      'space_cloned',
       'request_accepted',
       'request_rejected',
-      'invite_accepted',
-      'invite_declined',
       'general'
     ],
     required: true

@@ -13,10 +13,65 @@ const getFromEmail = () => {
   return process.env.EMAIL_FROM || "DevOneStack <onboarding@resend.dev>";
 };
 
+export const sendOtpEmail = async (email, otp) => {
+  console.log(`\n==================================================`);
+  console.log(`📧 [EMAIL OTP] Sent`);
+  console.log(`==================================================\n`);
+
+  const resend = getResendClient();
+  if (!resend) {
+    console.warn("⚠️ Resend API Key (RESEND_API_KEY) not configured. OTP printed above.");
+    return { success: false, reason: "no_api_key" };
+  }
+
+  try {
+    const { data, error } = await resend.emails.send({
+      from: getFromEmail(),
+      to: email,
+      subject: "Your DevOneStack verification code",
+      html: `
+        <!DOCTYPE html>
+        <html>
+        <head>
+          <meta charset="utf-8">
+          <style>
+            body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, Helvetica, Arial, sans-serif; background-color: #0c0d14; color: #f8fafc; margin: 0; padding: 40px 20px; }
+            .container { max-width: 520px; margin: 0 auto; background-color: #12131f; border: 1px solid #1e2038; border-radius: 12px; padding: 36px; text-align: center; }
+            .logo { font-size: 24px; font-weight: 800; color: #6366f1; letter-spacing: -0.5px; margin-bottom: 24px; }
+            h2 { color: #ffffff; font-size: 20px; font-weight: 700; margin-bottom: 12px; }
+            p { color: #94a3b8; font-size: 15px; line-height: 1.6; margin-bottom: 24px; }
+            .otp-box { display: inline-block; background-color: #1a1b2e; border: 1px solid #6366f1; color: #ffffff; font-size: 30px; font-weight: 800; letter-spacing: 8px; padding: 14px 28px; border-radius: 10px; margin-bottom: 24px; }
+            .footer { margin-top: 24px; padding-top: 20px; border-top: 1px solid #1e2038; font-size: 12px; color: #64748b; }
+          </style>
+        </head>
+        <body>
+          <div class="container">
+            <div class="logo">DevOneStack</div>
+            <h2>Verify your email</h2>
+            <p>Enter the following 6-digit verification code to activate your DevOneStack account. This code expires in 60 seconds.</p>
+            <div class="otp-box">${otp}</div>
+            <div class="footer">If you didn't request this code, you can safely ignore this email.</div>
+          </div>
+        </body>
+        </html>
+      `,
+    });
+
+    if (error) {
+      console.error("❌ Resend OTP email error:", error);
+      return { success: false, error };
+    }
+    return { success: true, data };
+  } catch (err) {
+    console.error("❌ Failed to send OTP email:", err.message);
+    return { success: false, error: err.message };
+  }
+};
+
 export const sendVerificationEmail = async (email, token) => {
   const clientUrl = process.env.CLIENT_URL || process.env.FRONTEND_URL || "http://localhost:5173";
   const url = `${clientUrl}/verify-email/${token}`;
-  
+
   console.log(`\n==================================================`);
   console.log(`📧 [EMAIL VERIFICATION] Link for ${email}:`);
   console.log(`🔗 ${url}`);

@@ -8,6 +8,7 @@ const UserSchema = new mongoose.Schema({
   googleId: { type: String, unique: true, sparse: true },
   githubId: { type: String, unique: true, sparse: true },
   avatarUrl: { type: String },
+  avatarPublicId: { type: String, default: '' },
   googleAvatarUrl: { type: String },
   displayName: { type: String },
   bio: { type: String, default: '' },
@@ -40,6 +41,7 @@ const UserSchema = new mongoose.Schema({
   tokenVersion: { type: Number, default: 0 },
   loginAttempts: { type: Number, default: 0 },
   lockUntil: { type: Date },
+  starredStackInitialized: { type: Boolean, default: false },
 }, { timestamps: true });
 
 UserSchema.pre('save', async function (next) {

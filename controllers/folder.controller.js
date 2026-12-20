@@ -8,7 +8,7 @@ import Snippet from '../models/Snippet.js';
 import SnippetContent from '../models/SnippetContent.js';
 import Prompt from '../models/Prompt.js';
 import Repo from '../models/Repo.js';
-import deleteFromCloudinary from '../utils/deleteFromCloudinary.js';
+import { safeDeleteCloudinaryAsset } from '../utils/cloudinaryCleanup.js';
 import {
   verifySpaceOwnership,
   verifySpaceViewAccess,
@@ -288,7 +288,7 @@ export const deleteFolder = async (req, res) => {
     if (cloudinaryItems.length > 0) {
       Promise.allSettled(
         cloudinaryItems.map(i =>
-          deleteFromCloudinary(i.publicId, i.docType === 'pdf' ? 'raw' : 'image')
+          safeDeleteCloudinaryAsset(i.publicId, i.docType === 'pdf' ? 'raw' : 'image')
         )
       ).catch(err => console.error('Cloudinary asset deletion error:', err));
     }

@@ -3,7 +3,8 @@ import jwt from "jsonwebtoken";
 import bcrypt from "bcryptjs";
 import User from "../models/User.js";
 import { signAccessToken, signRefreshToken } from "../utils/jwt.js";
-import { sendVerificationEmail, sendResetPasswordEmail, sendOAuthReminderEmail, sendResetConfirmationEmail } from "../utils/email.js";
+import { sendOtpEmail, sendResetPasswordEmail, sendOAuthReminderEmail, sendResetConfirmationEmail } from "../utils/email.js";
+import { safeDeleteCloudinaryAsset } from "../utils/cloudinaryCleanup.js";
 import { ensureUserHasUsername } from "../utils/usernameGenerator.js";
 import uploadToCloudinary from "../utils/uploadToCloudinary.js";
 
@@ -41,48 +42,48 @@ export const signup = async (req, res) => {
     const duplicateEmail = await User.findOne({ email: normalizedEmail });
     if (duplicateEmail) {
       if (!duplicateEmail.isVerified && duplicateEmail.provider === 'local') {
-        // User already started signup but hasn't verified: update password & resend verification email
+        // User already started signup but hasn't verified: update password & resend OTP
         duplicateEmail.passwordHash = password; // pre-save will hash
-        const verifyToken = crypto.randomBytes(32).toString("hex");
-        duplicateEmail.verifyToken = verifyToken;
-        duplicateEmail.verifyTokenExpiry = Date.now() + 24 * 60 * 60 * 1000; // 24 hours
+        const otp = Math.floor(100000 + Math.random() * 900000).toString();
+        duplicateEmail.verifyToken = otp;
+        duplicateEmail.verifyTokenExpiry = Date.now() + 60 * 1000; // 60 seconds
         await duplicateEmail.save();
 
         try {
-          await sendVerificationEmail(normalizedEmail, verifyToken);
+          await sendOtpEmail(normalizedEmail, otp);
         } catch (err) {
-          console.error("Error resending verification email:", err.message);
+          console.error("Error resending OTP email:", err.message);
         }
 
-        return res.status(200).json({ message: "Verification email resent! Please check your inbox." });
+        return res.status(200).json({ message: "Verification OTP sent to your email.", requiresOtp: true, email: normalizedEmail });
       }
 
-      return res.status(400).json({ error: "An account with this email already exists. Try logging in." });
+      return res.status(400).json({ error: "Unable to create account with these details. Please try again." });
     }
 
-    // 3. Create verification token
-    const verifyToken = crypto.randomBytes(32).toString("hex");
-    const verifyTokenExpiry = Date.now() + 24 * 60 * 60 * 1000; // 24 hours
+    // 3. Create 6-digit OTP
+    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    const verifyTokenExpiry = Date.now() + 60 * 1000; // 60 seconds
 
     // 4. Create user (password hash handled in pre-save hook)
     const user = new User({
       email: normalizedEmail,
       passwordHash: password,
       isVerified: false,
-      verifyToken,
+      verifyToken: otp,
       verifyTokenExpiry,
       provider: "local",
     });
     await user.save();
 
-    // 5. Send verification email
+    // 5. Send OTP email
     try {
-      await sendVerificationEmail(normalizedEmail, verifyToken);
+      await sendOtpEmail(normalizedEmail, otp);
     } catch (err) {
-      console.error("Error sending verification email:", err.message);
+      console.error("Error sending OTP email:", err.message);
     }
 
-    return res.status(201).json({ message: "Account created. Please verify your email." });
+    return res.status(201).json({ message: "Account created. Please enter the OTP sent to your email.", requiresOtp: true, email: normalizedEmail });
   } catch (err) {
     console.error("Signup error:", err);
     return res.status(500).json({ error: "Something went wrong on our end. Try again shortly." });
@@ -107,18 +108,18 @@ export const resendVerification = async (req, res) => {
       return res.status(400).json({ error: "This account is already verified. Please log in." });
     }
 
-    const verifyToken = crypto.randomBytes(32).toString("hex");
-    user.verifyToken = verifyToken;
-    user.verifyTokenExpiry = Date.now() + 24 * 60 * 60 * 1000;
+    const otp = Math.floor(100000 + Math.random() * 900000).toString();
+    user.verifyToken = otp;
+    user.verifyTokenExpiry = Date.now() + 10 * 60 * 1000;
     await user.save();
 
     try {
-      await sendVerificationEmail(normalizedEmail, verifyToken);
+      await sendOtpEmail(normalizedEmail, otp);
     } catch (err) {
-      console.error("Error resending verification email:", err.message);
+      console.error("Error resending OTP email:", err.message);
     }
 
-    return res.status(200).json({ message: "Verification email resent! Please check your inbox." });
+    return res.status(200).json({ message: "A new OTP has been sent to your email." });
   } catch (err) {
     console.error("Resend verification error:", err);
     return res.status(500).json({ error: "Something went wrong on our end. Try again shortly." });
@@ -138,12 +139,12 @@ export const login = async (req, res) => {
     // Find user (include select fields for passwordHash and verifyToken)
     let user = await User.findOne({ email: normalizedEmail }).select("+passwordHash");
     if (!user) {
-      return res.status(404).json({ error: "No account found with this email address. Please sign up first." });
+      return res.status(401).json({ error: "Incorrect email or password." });
     }
 
     if (user.provider !== "local" || !user.passwordHash) {
       return res.status(400).json({
-        error: `An account with this email exists via ${user.provider === 'google' ? 'Google' : user.provider}. Please sign in using that method.`
+        error: `Unable to login account with these details. Please try again.`
       });
     }
 
@@ -165,11 +166,27 @@ export const login = async (req, res) => {
       return res.status(401).json({ error: "Incorrect email or password." });
     }
 
-    // Password correct: activate unverified local account on valid credentials
+    // If unverified local account, send fresh OTP and require OTP verification
     if (!user.isVerified) {
-      user.isVerified = true;
-      user.verifyToken = undefined;
-      user.verifyTokenExpiry = undefined;
+      const otp = Math.floor(100000 + Math.random() * 900000).toString();
+      user.verifyToken = otp;
+      user.verifyTokenExpiry = Date.now() + 10 * 60 * 1000;
+      user.loginAttempts = 0;
+      user.lockUntil = undefined;
+      await user.save();
+
+      try {
+        await sendOtpEmail(normalizedEmail, otp);
+      } catch (err) {
+        console.error("Error sending OTP on login:", err.message);
+      }
+
+      return res.status(403).json({
+        error: "Please verify your email with the OTP sent to your inbox.",
+        unverified: true,
+        requiresOtp: true,
+        email: normalizedEmail,
+      });
     }
 
     // Reset lock & attempts
@@ -250,17 +267,24 @@ export const logout = async (req, res) => {
   return res.status(200).json({ message: "Logged out successfully" });
 };
 
-export const verifyEmail = async (req, res) => {
+export const verifyOtp = async (req, res) => {
   try {
-    const { token } = req.params;
+    const { email, otp } = req.body;
+    const normalizedEmail = typeof email === "string" ? email.trim().toLowerCase() : "";
+    const trimmedOtp = typeof otp === "string" ? otp.trim() : "";
 
-    const user = await User.findOne({
-      verifyToken: token,
+    if (!normalizedEmail || !trimmedOtp) {
+      return res.status(400).json({ error: "Email and OTP are required." });
+    }
+
+    let user = await User.findOne({
+      email: normalizedEmail,
+      verifyToken: trimmedOtp,
       verifyTokenExpiry: { $gt: Date.now() },
     });
 
     if (!user) {
-      return res.status(400).json({ error: "This verification link has expired or already been used." });
+      return res.status(400).json({ error: "Invalid or expired OTP. Please request a new one." });
     }
 
     user.isVerified = true;
@@ -268,12 +292,32 @@ export const verifyEmail = async (req, res) => {
     user.verifyTokenExpiry = undefined;
     await user.save();
 
+    let usernameGenerated = false;
+    if (!user.username) {
+      const usernameResult = await ensureUserHasUsername(user);
+      user = usernameResult.user;
+      usernameGenerated = usernameResult.generated;
+    }
+
+    const accessToken = signAccessToken(user._id, user.tokenVersion || 0);
+    const refreshToken = signRefreshToken(user._id, user.tokenVersion || 0);
+
+    res.cookie("refreshToken", refreshToken, getCookieOptions());
+
     return res.status(200).json({
-      message: "Verification passed! Please log in.",
-      email: user.email,
+      message: "Email verified successfully!",
+      accessToken,
+      user: {
+        _id: user._id,
+        username: user.username,
+        email: user.email,
+        displayName: user.displayName,
+        avatarUrl: user.avatarUrl,
+      },
+      usernameGenerated,
     });
   } catch (err) {
-    console.error("Verify email error:", err);
+    console.error("Verify OTP error:", err);
     return res.status(500).json({ error: "Something went wrong on our end. Try again shortly." });
   }
 };
@@ -502,7 +546,14 @@ export const updateProfile = async (req, res) => {
     if (phone !== undefined) user.phone = String(phone).trim();
     if (location !== undefined) user.location = String(location).trim();
     if (website !== undefined) user.website = String(website).trim();
-    if (avatarUrl !== undefined) user.avatarUrl = avatarUrl;
+    let oldAvatarPublicId = null;
+    if (avatarUrl !== undefined) {
+      if (!avatarUrl && user.avatarPublicId) {
+        oldAvatarPublicId = user.avatarPublicId;
+        user.avatarPublicId = '';
+      }
+      user.avatarUrl = avatarUrl;
+    }
 
     if (socials && typeof socials === 'object') {
       user.socials = {
@@ -524,6 +575,9 @@ export const updateProfile = async (req, res) => {
     }
 
     await user.save();
+    if (oldAvatarPublicId) {
+      await safeDeleteCloudinaryAsset(oldAvatarPublicId, 'image');
+    }
     return res.json({ message: "Profile updated successfully", user });
   } catch (err) {
     console.error("updateProfile error:", err);
@@ -551,8 +605,14 @@ export const uploadAvatar = async (req, res) => {
       return res.status(404).json({ error: "User not found" });
     }
 
+    const oldAvatarPublicId = user.avatarPublicId;
     user.avatarUrl = result.secure_url;
+    user.avatarPublicId = result.public_id;
     await user.save();
+
+    if (oldAvatarPublicId && oldAvatarPublicId !== result.public_id) {
+      await safeDeleteCloudinaryAsset(oldAvatarPublicId, 'image');
+    }
 
     return res.json({
       message: "Avatar updated successfully",

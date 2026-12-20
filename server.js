@@ -15,14 +15,12 @@ import learningRoutes from "./routes/learning.routes.js";
 import snippetRoutes from "./routes/snippet.routes.js";
 import repoRoutes from "./routes/repo.routes.js";
 import promptRoutes from "./routes/prompt.routes.js";
-import communityRoutes from "./routes/community.routes.js";
 import tagRoutes from "./routes/tag.routes.js";
 import dashboardRoutes from "./routes/dashboard.routes.js";
 import folderRoutes from "./routes/folder.routes.js";
 import itemRoutes from "./routes/item.routes.js";
-import cloneRoutes from "./routes/clone.routes.js";
-import collaborationRoutes from "./routes/collaboration.routes.js";
 import reportRoutes from "./routes/report.routes.js";
+import starredStackRoutes from "./routes/starredStack.routes.js";
 import Space from "./models/Space.js";
 import path from "path";
 
@@ -99,14 +97,12 @@ app.use(passport.initialize());
 // API Routes
 app.use("/api/auth", authRoutes);
 app.use("/api/inbox", inboxRoutes);
-app.use("/api/community", communityRoutes);
-app.use("/api/clone", cloneRoutes);
-app.use("/api/collaborators", collaborationRoutes);
 app.use("/api/reports", reportRoutes);
 app.use("/api/boilerplates", boilerplateRoutes);
 app.use("/api/history", historyRoutes);
 app.use("/api/dashboard", dashboardRoutes);
 app.use("/api/pinned", dashboardRoutes);
+app.use("/api/starred-stacks", starredStackRoutes);
 
 // Specific space sub-resources mounted first
 app.use("/api/spaces/:spaceId/folders", folderRoutes);
@@ -116,7 +112,6 @@ app.use("/api/spaces/:spaceId/learnings", learningRoutes);
 app.use("/api/spaces/:spaceId/snippets", snippetRoutes);
 app.use("/api/spaces/:spaceId/repos", repoRoutes);
 app.use("/api/spaces/:spaceId/prompts", promptRoutes);
-app.use("/api/spaces/:spaceId/communities", communityRoutes);
 app.use("/api/spaces/:spaceId/tags", tagRoutes);
 
 // Base space CRUD operations
