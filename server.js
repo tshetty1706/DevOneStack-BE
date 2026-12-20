@@ -20,6 +20,7 @@ import dashboardRoutes from "./routes/dashboard.routes.js";
 import folderRoutes from "./routes/folder.routes.js";
 import itemRoutes from "./routes/item.routes.js";
 import reportRoutes from "./routes/report.routes.js";
+import starredStackRoutes from "./routes/starredStack.routes.js";
 import Space from "./models/Space.js";
 import path from "path";
 
@@ -101,6 +102,7 @@ app.use("/api/boilerplates", boilerplateRoutes);
 app.use("/api/history", historyRoutes);
 app.use("/api/dashboard", dashboardRoutes);
 app.use("/api/pinned", dashboardRoutes);
+app.use("/api/starred-stacks", starredStackRoutes);
 
 // Specific space sub-resources mounted first
 app.use("/api/spaces/:spaceId/folders", folderRoutes);

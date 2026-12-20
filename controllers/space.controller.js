@@ -1,5 +1,6 @@
 import crypto from "crypto";
 import Space from "../models/Space.js";
+import StarredStack from "../models/StarredStack.js";
 import Notification from "../models/Notification.js";
 import User from "../models/User.js";
 import InboxItem from "../models/InboxItem.js";
@@ -33,21 +34,27 @@ export const getSpaces = async (req, res) => {
     let query = {};
 
     if (tab === 'starred') {
-      query = { starredBy: ownerId, visibility: 'public' };
+      query = {
+        starredBy: ownerId,
+        $or: [
+          { visibility: 'public' },
+          { owner: ownerId },
+          { 'collaborators.user': ownerId }
+        ]
+      };
     } else if (tab === 'archived') {
       query = { owner: ownerId, isArchived: true };
     } else if (tab === 'shared') {
-      // Spaces where user is an authorized collaborator
-      query = { 'collaborators.user': ownerId };
+      // Spaces where user is an active collaborator (and not the owner)
+      query = { owner: { $ne: ownerId }, 'collaborators.user': ownerId };
     } else if (tab === 'mine') {
       query = { owner: ownerId, isArchived: { $ne: true } };
     } else {
-      // 'all' or default -> user's owned spaces and collaborated spaces
+      // 'all' or default -> strictly user's owned spaces and active collaborated spaces (no starred spaces)
       query = {
         $or: [
           { owner: ownerId },
-          { 'collaborators.user': ownerId },
-          { starredBy: ownerId, visibility: 'public' }
+          { 'collaborators.user': ownerId }
         ]
       };
     }
@@ -525,16 +532,13 @@ export const toggleStarSpace = async (req, res) => {
       return res.status(404).json({ error: "Space not found" });
     }
 
-    // Only public spaces can be starred
-    if (space.visibility !== 'public') {
+    // Only public spaces can be starred by non-owners; owners can star their own public or private spaces
+    const isOwner = space.owner.toString() === userId.toString();
+    if (space.visibility !== 'public' && !isOwner) {
       return res.status(400).json({ error: "Private spaces cannot be starred." });
     }
 
-    // Cannot star own space
-    if (space.owner.toString() === userId.toString()) {
-      return res.status(400).json({ error: "You cannot star your own space." });
-    }
-
+    // Check current starred state (owners are allowed to star their own spaces)
     const isStarred = space.starredBy && space.starredBy.some(s => s.toString() === userId.toString());
 
     let updatedSpace;
@@ -547,6 +551,12 @@ export const toggleStarSpace = async (req, res) => {
         },
         { new: true }
       ).populate('owner', 'username displayName avatarUrl');
+
+      // Remove from all of this user's Starred Stacks on global un-star
+      await StarredStack.updateMany(
+        { owner: userId },
+        { $pull: { spaces: space._id } }
+      );
     } else {
       updatedSpace = await Space.findByIdAndUpdate(
         id,
@@ -557,18 +567,20 @@ export const toggleStarSpace = async (req, res) => {
         { new: true }
       ).populate('owner', 'username displayName avatarUrl');
 
-      // Dispatch notification to Space owner
-      await createInboxNotification({
-        recipient: space.owner,
-        sender: userId,
-        type: 'notification',
-        category: 'space_starred',
-        data: {
-          spaceId: space._id,
-          spaceName: space.name,
-          text: `starred your Space "${space.name}"`
-        }
-      });
+      // Dispatch notification to Space owner (skip self-notification)
+      if (space.owner.toString() !== userId.toString()) {
+        await createInboxNotification({
+          recipient: space.owner,
+          sender: userId,
+          type: 'notification',
+          category: 'space_starred',
+          data: {
+            spaceId: space._id,
+            spaceName: space.name,
+            text: `starred your Space "${space.name}"`
+          }
+        });
+      }
     }
 
     if (updatedSpace.starsCount < 0) {
@@ -764,48 +776,80 @@ export const searchUsersByUniqueId = async (req, res) => {
 
     if (!rawQuery) {
       const ownedSpaces = await Space.find({ owner: req.user._id })
-        .select('collaborators')
+        .select('_id collaborators')
         .populate('collaborators.user', 'username displayName avatarUrl')
         .lean();
 
+      const ownedSpaceIds = ownedSpaces.map((sp) => sp._id.toString());
+
+      const pastNotifications = await Notification.find({
+        $or: [
+          { sender: req.user._id, type: 'invitation' },
+          { sender: req.user._id, 'data.spaceId': { $in: ownedSpaceIds } },
+          { recipient: req.user._id, 'data.spaceId': { $in: ownedSpaceIds } },
+        ],
+      })
+        .select('sender recipient')
+        .populate('sender', 'username displayName avatarUrl')
+        .populate('recipient', 'username displayName avatarUrl')
+        .sort({ createdAt: -1 })
+        .limit(50)
+        .lean();
+
       const seen = new Map();
+      const addCandidate = (u) => {
+        if (!u || !u._id) return;
+        const uid = u._id.toString();
+        if (excludedIds.has(uid) || seen.has(uid)) return;
+        seen.set(uid, {
+          _id: u._id,
+          username: u.username,
+          displayName: u.displayName || u.username,
+          avatarUrl: u.avatarUrl || '',
+        });
+      };
+
       for (const sp of ownedSpaces) {
         for (const c of sp.collaborators || []) {
-          const u = c.user;
-          if (!u || !u._id) continue;
-          const uid = u._id.toString();
-          if (excludedIds.has(uid) || seen.has(uid)) continue;
-          seen.set(uid, {
-            _id: u._id,
-            username: u.username,
-            displayName: u.displayName || u.username,
-            avatarUrl: u.avatarUrl || '',
-          });
+          addCandidate(c.user);
+        }
+      }
+      for (const n of pastNotifications) {
+        if (n.recipient && n.recipient._id.toString() !== currentUserId) {
+          addCandidate(n.recipient);
+        }
+        if (n.sender && n.sender._id.toString() !== currentUserId) {
+          addCandidate(n.sender);
         }
       }
       return res.json({ users: Array.from(seen.values()).slice(0, 10) });
     }
 
     if (!/^[a-zA-Z0-9_.-]{1,40}$/.test(rawQuery)) {
-      return res.json({ users: [] });
+      return res.json({ users: [], exactMatch: true, notFound: true });
     }
 
     const escaped = rawQuery.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const users = await User.find({
-      username: { $regex: `^${escaped}`, $options: 'i' },
+    const user = await User.findOne({
+      username: { $regex: `^${escaped}$`, $options: 'i' },
       _id: { $nin: Array.from(excludedIds) },
     })
       .select('username displayName avatarUrl')
-      .limit(10)
       .lean();
 
+    if (!user) {
+      return res.json({ users: [], exactMatch: true, notFound: true });
+    }
+
     return res.json({
-      users: users.map((u) => ({
-        _id: u._id,
-        username: u.username,
-        displayName: u.displayName || u.username,
-        avatarUrl: u.avatarUrl || '',
-      })),
+      users: [{
+        _id: user._id,
+        username: user.username,
+        displayName: user.displayName || user.username,
+        avatarUrl: user.avatarUrl || '',
+      }],
+      exactMatch: true,
+      notFound: false,
     });
   } catch (err) {
     console.error('searchUsersByUniqueId error:', err);
@@ -1022,6 +1066,25 @@ export const removeCollaborator = async (req, res) => {
 
     space.contributorsCount = 1 + space.collaborators.length;
     await space.save();
+
+    if (isSelf) {
+      const actorName = req.user.displayName || req.user.username || 'A collaborator';
+      await createInboxNotification({
+        recipient: space.owner,
+        sender: req.user._id,
+        type: 'notification',
+        category: 'general',
+        data: {
+          spaceId: space._id.toString(),
+          spaceName: space.name,
+          actorName,
+          actorUsername: req.user.username,
+          actorAvatar: req.user.avatarUrl || '',
+          text: `left your Space "${space.name}".`,
+          message: `${actorName} left your Space "${space.name}".`,
+        },
+      });
+    }
 
     return res.json({ message: isSelf ? 'Left Space' : 'Collaborator access removed' });
   } catch (err) {

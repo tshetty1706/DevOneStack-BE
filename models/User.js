@@ -41,6 +41,7 @@ const UserSchema = new mongoose.Schema({
   tokenVersion: { type: Number, default: 0 },
   loginAttempts: { type: Number, default: 0 },
   lockUntil: { type: Date },
+  starredStackInitialized: { type: Boolean, default: false },
 }, { timestamps: true });
 
 UserSchema.pre('save', async function (next) {

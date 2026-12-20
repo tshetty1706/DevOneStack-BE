@@ -144,7 +144,7 @@ export const login = async (req, res) => {
 
     if (user.provider !== "local" || !user.passwordHash) {
       return res.status(400).json({
-        error: `An account with this email exists via ${user.provider === 'google' ? 'Google' : user.provider}. Please sign in using that method.`
+        error: `Unable to login account with these details. Please try again.`
       });
     }
 
