@@ -146,14 +146,36 @@ export const respondToRequest = async (req, res) => {
           (c) => c.user.toString() === userId.toString()
         );
         if (!alreadyCollab) {
-          space.collaborators.push({
-            user: userId,
-            role,
-            addedAt: new Date(),
-            addedBy: requestNotif.sender,
-          });
-          space.contributorsCount = 1 + space.collaborators.length;
-          await space.save();
+          const MAX_ACTIVE_CONTRIBUTORS = 5;
+          if ((space.collaborators || []).length >= MAX_ACTIVE_CONTRIBUTORS) {
+            return res.status(400).json({
+              error: 'This Space has reached the maximum of 5 active contributors.',
+            });
+          }
+          const updated = await Space.findOneAndUpdate(
+            {
+              _id: spaceId,
+              'collaborators.user': { $ne: userId },
+              'collaborators.4': { $exists: false },
+            },
+            {
+              $push: {
+                collaborators: {
+                  user: userId,
+                  role,
+                  addedAt: new Date(),
+                  addedBy: requestNotif.sender,
+                },
+              },
+              $inc: { contributorsCount: 1 },
+            },
+            { new: true }
+          );
+          if (!updated) {
+            return res.status(400).json({
+              error: 'This Space has reached the maximum of 5 active contributors.',
+            });
+          }
         }
       }
     }

@@ -120,11 +120,13 @@ export const getSpace = async (req, res) => {
 
     // Lineage & Attribution: preserve clonedFrom metadata (informational only)
     if (space.clonedFrom?.spaceId) {
-      const ownerName = space.clonedFrom.originalOwnerName || space.clonedFrom.originalOwnerUsername || 'Unknown';
+      const originalOwnerName = space.clonedFrom.originalOwnerName || space.clonedFrom.originalOwnerUsername || 'Unknown';
+      const spaceOwnerName = space.owner?.displayName || space.owner?.username || 'Unknown';
       space.clonedAttribution = {
-        label: `Originally created by ${ownerName}`,
-        originalOwnerName: ownerName,
+        label: `Original Space Owner: ${originalOwnerName}`,
+        originalOwnerName,
         originalOwnerUsername: space.clonedFrom.originalOwnerUsername || '',
+        spaceOwnerName,
       };
     }
 
@@ -382,8 +384,7 @@ export const updateSpace = async (req, res) => {
     }
 
     if (visibility !== undefined) {
-      const existing = await Space.findById(id);
-      if (!existing || !can(req.user._id, 'change_visibility', existing)) {
+      if (!can(req.user._id, 'change_visibility', existingSpace)) {
         return res.status(403).json({ error: 'You are not allowed to change visibility for this Space' });
       }
       if (visibility === 'private') {
@@ -397,11 +398,10 @@ export const updateSpace = async (req, res) => {
     }
 
     if (req.body.clonePermissions !== undefined) {
-      const existing = await Space.findById(id);
-      if (!existing || !can(req.user._id, 'manage_clone_permissions', existing)) {
+      if (!can(req.user._id, 'manage_clone_permissions', existingSpace)) {
         return res.status(403).json({ error: 'Clone permissions cannot be modified for this Space' });
       }
-      const effectiveVisibility = visibility !== undefined ? visibility : existing.visibility;
+      const effectiveVisibility = visibility !== undefined ? visibility : existingSpace.visibility;
       const cp = req.body.clonePermissions || {};
       const allowCloning = Boolean(cp.allowCloning);
       if (allowCloning && effectiveVisibility !== 'public') {
@@ -532,10 +532,9 @@ export const toggleStarSpace = async (req, res) => {
       return res.status(404).json({ error: "Space not found" });
     }
 
-    // Only public spaces can be starred by non-owners; owners can star their own public or private spaces
-    const isOwner = space.owner.toString() === userId.toString();
-    if (space.visibility !== 'public' && !isOwner) {
-      return res.status(400).json({ error: "Private spaces cannot be starred." });
+    // Only public spaces can be starred by any logged-in user; private spaces only by owner or authorized collaborators
+    if (!can(req.user, 'star', space)) {
+      return res.status(403).json({ error: "You do not have permission to star this private Space." });
     }
 
     // Check current starred state (owners are allowed to star their own spaces)
@@ -588,7 +587,11 @@ export const toggleStarSpace = async (req, res) => {
       await updatedSpace.save();
     }
 
-    return res.json(updatedSpace);
+    const responseObj = updatedSpace.toObject ? updatedSpace.toObject() : updatedSpace;
+    responseObj.isStarred = !isStarred;
+    responseObj.message = isStarred ? 'Removed from Starred' : 'Space starred';
+
+    return res.json(responseObj);
   } catch (err) {
     console.error("toggleStarSpace error:", err);
     return res.status(500).json({ error: "Something went wrong on our end. Try again shortly." });
@@ -945,6 +948,13 @@ export const addCollaborator = async (req, res) => {
       return res.status(400).json({ error: 'Space owner already has full access' });
     }
 
+    const MAX_ACTIVE_CONTRIBUTORS = 5;
+    if ((space.collaborators || []).length >= MAX_ACTIVE_CONTRIBUTORS) {
+      return res.status(400).json({
+        error: 'Your Space can have up to 5 active contributors. Remove an existing contributor to invite someone new.',
+      });
+    }
+
     const alreadyAdded = (space.collaborators || []).some(
       (c) => c.user.toString() === targetUser._id.toString()
     );
@@ -1142,9 +1152,10 @@ export const cloneSpace = async (req, res) => {
     }
 
     const cp = source.clonePermissions || {};
-    const canPublish = Boolean(cp.allowPublishing);
-    const canInviteCollaborators = Boolean(cp.allowCollaborators);
-    const canAllowCloning = Boolean(cp.allowOthersToClone);
+    const isSourceClone = Boolean(source.clonedFrom?.spaceId);
+    const canPublish = Boolean(cp.allowPublishing) && (!isSourceClone || source.cloneCapabilities?.canPublish !== false);
+    const canInviteCollaborators = Boolean(cp.allowCollaborators) && (!isSourceClone || source.cloneCapabilities?.canInviteCollaborators !== false);
+    const canAllowCloning = Boolean(cp.allowOthersToClone) && (!isSourceClone || source.cloneCapabilities?.canAllowCloning !== false);
 
     const requestedVisibility = req.body?.visibility === 'public' ? 'public' : 'private';
     const finalVisibility = canPublish ? requestedVisibility : 'private';
@@ -1185,9 +1196,16 @@ export const cloneSpace = async (req, res) => {
       },
       clonedFrom: {
         spaceId: source._id,
-        originalOwnerId: source.owner?._id || source.owner,
-        originalOwnerName: source.owner?.displayName || source.owner?.username || 'Unknown',
-        originalOwnerUsername: source.owner?.username || '',
+        originalOwnerId: source.clonedFrom?.originalOwnerId || source.owner?._id || source.owner,
+        originalOwnerName:
+          source.clonedFrom?.originalOwnerName ||
+          source.owner?.displayName ||
+          source.owner?.username ||
+          'Unknown',
+        originalOwnerUsername:
+          source.clonedFrom?.originalOwnerUsername ||
+          source.owner?.username ||
+          '',
         clonedAt: new Date(),
       },
     });
@@ -1229,6 +1247,30 @@ export const cloneSpace = async (req, res) => {
         };
       });
       await Item.insertMany(clonedItems);
+    }
+
+    // Atomically increment persistent historical clone count on the source Space
+    await Space.findByIdAndUpdate(source._id, { $inc: { clonesCount: 1 } });
+
+    // Notify the original Space owner (skip self-cloning)
+    const sourceOwnerId = source.owner?._id ? source.owner._id.toString() : source.owner?.toString();
+    if (sourceOwnerId && sourceOwnerId !== req.user._id.toString()) {
+      const clonerName = req.user.displayName || req.user.username || 'Someone';
+      await createInboxNotification({
+        recipient: source.owner?._id || source.owner,
+        sender: req.user._id,
+        type: 'notification',
+        category: 'space_cloned',
+        data: {
+          spaceId: source._id.toString(),
+          spaceName: source.name,
+          clonerName,
+          clonerUsername: req.user.username,
+          clonedAt: new Date().toISOString(),
+          text: `cloned your Space "${source.name}".`,
+          message: `${clonerName} cloned your Space "${source.name}".`,
+        },
+      });
     }
 
     await logUserHistory(

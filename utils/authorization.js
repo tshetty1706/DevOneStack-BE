@@ -58,8 +58,9 @@ export function can(user, action, space) {
       return true;
 
     case 'star':
-      if (space.visibility !== 'public') return false;
-      return Boolean(userId && !isOwner);
+      if (!userId) return false;
+      if (space.visibility === 'public') return true;
+      return isOwner || isCollaborator;
 
     case 'clone':
       if (space.visibility !== 'public') return false;

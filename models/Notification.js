@@ -12,6 +12,7 @@ const NotificationSchema = new mongoose.Schema({
       'post_comment',
       'comment_reply',
       'space_starred',
+      'space_cloned',
       'request_accepted',
       'request_rejected',
       'general'

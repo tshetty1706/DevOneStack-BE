@@ -10,6 +10,7 @@ const SpaceSchema = new mongoose.Schema({
   starsCount:       { type: Number, default: 0, min: 0 },
   viewsCount:       { type: Number, default: 0, min: 0 },
   sharesCount:      { type: Number, default: 0, min: 0 },
+  clonesCount:      { type: Number, default: 0, min: 0 },
   contributorsCount:{ type: Number, default: 1, min: 1 },
   starredBy:        [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
   icon:             { type: String },
