@@ -3,6 +3,7 @@ import CommunityPost from "../models/CommunityPost.js";
 import PostVote from "../models/PostVote.js";
 import SavedPost from "../models/SavedPost.js";
 import CommunityReply from "../models/CommunityReply.js";
+import ReplyVote from "../models/ReplyVote.js";
 import Space from "../models/Space.js";
 import User from "../models/User.js";
 import Follow from "../models/Follow.js";
@@ -433,19 +434,34 @@ export const unsavePost = async (req, res) => {
 export const getReplies = async (req, res) => {
   try {
     const { postId } = req.params;
-    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
-    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 20));
-    const [replies, total] = await Promise.all([
-      CommunityReply.find({ postId, deletedAt: null })
-        .sort({ createdAt: 1 })
-        .skip((page - 1) * limit)
-        .limit(limit)
-        .populate("authorId", "username displayName avatarUrl")
-        .populate("mentions", "username displayName")
-        .lean(),
-      CommunityReply.countDocuments({ postId, deletedAt: null }),
-    ]);
-    return res.json({ replies, page, limit, total, hasMore: page * limit < total });
+    const rawReplies = await CommunityReply.find({ postId })
+      .sort({ createdAt: 1 })
+      .populate("authorId", "username displayName avatarUrl")
+      .populate("mentions", "username displayName")
+      .lean();
+
+    const voteMap = new Map();
+    if (req.user?._id && rawReplies.length > 0) {
+      const replyIds = rawReplies.map((r) => r._id);
+      const votes = await ReplyVote.find({ replyId: { $in: replyIds }, userId: req.user._id })
+        .select("replyId value")
+        .lean();
+      for (const v of votes) voteMap.set(v.replyId.toString(), v.value);
+    }
+
+    const replies = rawReplies.map((r) => {
+      const isDeleted = Boolean(r.deletedAt);
+      return {
+        ...r,
+        isDeleted,
+        content: isDeleted ? "" : r.content,
+        authorId: isDeleted ? null : r.authorId,
+        userVote: voteMap.get(r._id.toString()) || 0,
+      };
+    });
+
+    const activeCount = replies.filter((r) => !r.isDeleted).length;
+    return res.json({ replies, total: activeCount });
   } catch (err) {
     console.error("getReplies error:", err);
     return res.status(500).json({ error: "Failed to load replies" });
@@ -456,14 +472,28 @@ export const createReply = async (req, res) => {
   try {
     const { postId } = req.params;
     const content = String(req.body?.content || "").trim();
+    const rawParentId = req.body?.parentReplyId || null;
     if (!content) return res.status(400).json({ error: "Reply content is required" });
 
     const post = await CommunityPost.findOne({ _id: postId, deletedAt: null }).select("authorId").lean();
     if (!post) return res.status(404).json({ error: "Post not found" });
 
+    let parentReplyId = null;
+    if (rawParentId && mongoose.Types.ObjectId.isValid(rawParentId)) {
+      const parent = await CommunityReply.findOne({ _id: rawParentId, postId }).select("_id deletedAt").lean();
+      if (!parent) {
+        return res.status(404).json({ error: "Parent reply not found in this post" });
+      }
+      if (parent.deletedAt) {
+        return res.status(400).json({ error: "Cannot reply to a deleted reply." });
+      }
+      parentReplyId = parent._id;
+    }
+
     const mentionIds = await resolveMentions(content, req.body?.mentions);
     const reply = await CommunityReply.create({
       postId,
+      parentReplyId,
       authorId: req.user._id,
       content,
       mentions: mentionIds,
@@ -508,10 +538,79 @@ export const createReply = async (req, res) => {
       .populate("authorId", "username displayName avatarUrl")
       .populate("mentions", "username displayName")
       .lean();
-    return res.status(201).json({ reply: populated });
+    return res.status(201).json({ reply: { ...populated, isDeleted: false, userVote: 0 } });
   } catch (err) {
     console.error("createReply error:", err);
     return res.status(500).json({ error: "Failed to post reply" });
+  }
+};
+
+export const voteReply = async (req, res) => {
+  try {
+    const { replyId } = req.params;
+    const value = Number(req.body?.value);
+    if (![1, -1].includes(value)) {
+      return res.status(400).json({ error: "Vote value must be 1 or -1" });
+    }
+    const reply = await CommunityReply.findOne({ _id: replyId, deletedAt: null })
+      .select("upvoteCount downvoteCount")
+      .lean();
+    if (!reply) return res.status(404).json({ error: "Reply not found" });
+
+    const existing = await ReplyVote.findOne({ replyId, userId: req.user._id });
+    let inc = {};
+    if (existing) {
+      if (existing.value === value) {
+        return res.json({
+          userVote: value,
+          upvoteCount: reply.upvoteCount || 0,
+          downvoteCount: reply.downvoteCount || 0,
+        });
+      }
+      existing.value = value;
+      await existing.save();
+      inc = value === 1 ? { upvoteCount: 1, downvoteCount: -1 } : { upvoteCount: -1, downvoteCount: 1 };
+    } else {
+      await ReplyVote.create({ replyId, userId: req.user._id, value });
+      inc = value === 1 ? { upvoteCount: 1 } : { downvoteCount: 1 };
+    }
+
+    const updated = await CommunityReply.findByIdAndUpdate(replyId, { $inc: inc }, { new: true })
+      .select("upvoteCount downvoteCount");
+    return res.json({
+      userVote: value,
+      upvoteCount: Math.max(0, updated.upvoteCount || 0),
+      downvoteCount: Math.max(0, updated.downvoteCount || 0),
+    });
+  } catch (err) {
+    console.error("voteReply error:", err);
+    return res.status(500).json({ error: "Failed to vote on reply" });
+  }
+};
+
+export const removeReplyVote = async (req, res) => {
+  try {
+    const { replyId } = req.params;
+    const deleted = await ReplyVote.findOneAndDelete({ replyId, userId: req.user._id });
+    if (!deleted) {
+      const reply = await CommunityReply.findById(replyId).select("upvoteCount downvoteCount").lean();
+      return res.json({
+        userVote: 0,
+        upvoteCount: reply?.upvoteCount || 0,
+        downvoteCount: reply?.downvoteCount || 0,
+      });
+    }
+    const inc = deleted.value === 1 ? { upvoteCount: -1 } : { downvoteCount: -1 };
+    const updated = await CommunityReply.findByIdAndUpdate(replyId, { $inc: inc }, { new: true })
+      .select("upvoteCount downvoteCount");
+    return res.json({
+      userVote: 0,
+      upvoteCount: Math.max(0, updated?.upvoteCount || 0),
+      downvoteCount: Math.max(0, updated?.downvoteCount || 0),
+    });
+  } catch (err) {
+    console.error("removeReplyVote error:", err);
+    return res.status(500).json({ error: "Failed to remove vote" });
   }
 };
 
@@ -625,6 +724,39 @@ export const getMyPosts = async (req, res) => {
   }
 };
 
+export const getMyReplies = async (req, res) => {
+  try {
+    const page = Math.max(1, parseInt(req.query.page, 10) || 1);
+    const limit = Math.min(50, Math.max(1, parseInt(req.query.limit, 10) || 20));
+
+    const replies = await CommunityReply.find({
+      authorId: req.user._id,
+      deletedAt: null,
+    })
+      .sort({ createdAt: -1 })
+      .skip((page - 1) * limit)
+      .limit(limit)
+      .populate("authorId", "username displayName avatarUrl")
+      .populate({
+        path: "postId",
+        select: "title type authorId deletedAt",
+        populate: { path: "authorId", select: "username displayName" },
+      })
+      .populate({
+        path: "parentReplyId",
+        select: "authorId deletedAt",
+        populate: { path: "authorId", select: "username displayName" },
+      })
+      .lean();
+
+    const activeReplies = replies.filter((r) => r.postId && !r.postId.deletedAt);
+    return res.json({ replies: activeReplies, page, limit });
+  } catch (err) {
+    console.error("getMyReplies error:", err);
+    return res.status(500).json({ error: "Failed to load your replies" });
+  }
+};
+
 export const getPopularSpaces = async (req, res) => {
   try {
     const limit = Math.min(20, Math.max(1, parseInt(req.query.limit, 10) || 10));
@@ -687,18 +819,69 @@ export const getTrendingTopics = async (req, res) => {
 export const getMentionSuggestions = async (req, res) => {
   try {
     const q = String(req.query.q || "").trim().replace(/^@/, "");
-    const follows = await Follow.find({ follower: req.user._id }).select("following").lean();
-    const followedIds = follows.map((f) => f.following);
-    if (!followedIds.length) return res.json({ users: [] });
+    const postId = req.query.postId;
 
-    const userFilter = { _id: { $in: followedIds } };
-    if (q) {
-      userFilter.username = { $regex: q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" };
+    // 1. Users followed by current user
+    const follows = await Follow.find({ follower: req.user._id }).select("following").lean();
+    const candidateIdSet = new Set(follows.map((f) => f.following.toString()));
+
+    // 2. Original Community post author (deduplicated)
+    if (postId && mongoose.Types.ObjectId.isValid(postId)) {
+      const post = await CommunityPost.findOne({ _id: postId, deletedAt: null }).select("authorId").lean();
+      if (post?.authorId) candidateIdSet.add(post.authorId.toString());
     }
-    const users = await User.find(userFilter).select("username displayName avatarUrl").limit(8).lean();
-    return res.json({ users });
+
+    const candidateIds = Array.from(candidateIdSet);
+    let results = [];
+
+    if (candidateIds.length > 0) {
+      const filter = { _id: { $in: candidateIds } };
+      if (q) {
+        filter.username = { $regex: q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), $options: "i" };
+      }
+      results = await User.find(filter).select("username displayName avatarUrl").limit(8).lean();
+    }
+
+    // 3. For users outside followed + post author: exact case-insensitive username match only
+    if (q) {
+      const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      const exactUser = await User.findOne({
+        username: { $regex: `^${escaped}$`, $options: "i" },
+      })
+        .select("username displayName avatarUrl")
+        .lean();
+      if (exactUser && !results.some((u) => u._id.toString() === exactUser._id.toString())) {
+        results.push(exactUser);
+      }
+    }
+
+    return res.json({ users: results.slice(0, 8) });
   } catch (err) {
     console.error("getMentionSuggestions error:", err);
     return res.status(500).json({ error: "Failed to load mention suggestions" });
+  }
+};
+
+export const getPublicUserProfile = async (req, res) => {
+  try {
+    const raw = String(req.params.username || "").trim().replace(/^@/, "");
+    if (!raw) return res.status(404).json({ error: "User not found" });
+    const escaped = raw.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const user = await User.findOne({
+      username: { $regex: `^${escaped}$`, $options: "i" },
+    })
+      .select("username displayName avatarUrl bio createdAt")
+      .lean();
+    if (!user) return res.status(404).json({ error: "User not found" });
+
+    const spaces = await Space.find({ owner: user._id, visibility: "public" })
+      .sort({ updatedAt: -1 })
+      .select("name description thumbnail icon iconKey tags viewsCount starsCount clonesCount visibility updatedAt")
+      .lean();
+
+    return res.json({ user, spaces });
+  } catch (err) {
+    console.error("getPublicUserProfile error:", err);
+    return res.status(500).json({ error: "Failed to load profile" });
   }
 };

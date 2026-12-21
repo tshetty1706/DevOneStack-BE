@@ -14,12 +14,16 @@ import {
   createReply,
   updateReply,
   deleteReply,
+  voteReply,
+  removeReplyVote,
   getSavedPosts,
   getVotedPosts,
   getMyPosts,
+  getMyReplies,
   getPopularSpaces,
   getTrendingTopics,
   getMentionSuggestions,
+  getPublicUserProfile,
 } from "../controllers/community.controller.js";
 
 const router = express.Router();
@@ -28,11 +32,13 @@ const router = express.Router();
 router.get("/popular-spaces", optionalProtectRoute, getPopularSpaces);
 router.get("/trending-topics", optionalProtectRoute, getTrendingTopics);
 router.get("/mentions/suggestions", protectRoute, getMentionSuggestions);
+router.get("/users/:username", optionalProtectRoute, getPublicUserProfile);
 
 // Personal lists
 router.get("/saved", protectRoute, getSavedPosts);
 router.get("/voted-posts", protectRoute, getVotedPosts);
 router.get("/my-posts", protectRoute, getMyPosts);
+router.get("/my-replies", protectRoute, getMyReplies);
 
 // Posts
 router.get("/posts", optionalProtectRoute, getPosts);
@@ -52,5 +58,7 @@ router.get("/posts/:postId/replies", optionalProtectRoute, getReplies);
 router.post("/posts/:postId/replies", protectRoute, createReply);
 router.patch("/replies/:replyId", protectRoute, updateReply);
 router.delete("/replies/:replyId", protectRoute, deleteReply);
+router.put("/replies/:replyId/vote", protectRoute, voteReply);
+router.delete("/replies/:replyId/vote", protectRoute, removeReplyVote);
 
 export default router;
